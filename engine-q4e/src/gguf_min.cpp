@@ -21,6 +21,7 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_BF16: return {1, 2};
         case G_I32: return {1, 4};
         case G_Q4_0: return {32, 18};
+        case G_Q5_0: return {32, 22};   // titan (Dec 8): ggml-org's PLE table
         case G_Q8_0: return {32, 34};
         case G_Q4_K: return {256, 144};
         case G_Q5_K: return {256, 176};
@@ -99,6 +100,8 @@ GgufMin::GgufMin(const std::string& first) {
             load(p, false);
         }
     }
+    // titan (Dec 8): ggml-org ships the MTP layer as a separate file (mtp-Qwen4-35B-A3B-*.gguf): take the tensors that are missing
+    if (const char* x = std::getenv("Q4E_EXTRA_GGUF")) load(x, false);
 }
 
 GgufMin::~GgufMin() {
@@ -218,7 +221,7 @@ void GgufMin::load(const std::string& path, bool meta) {
             if (data0 + offs[k] + x.nbytes > hi) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past the MTP run");
             x.data = blob + (data0 + offs[k] - lo);
         }
-        tensors_[x.name] = x;
+        if (meta || !tensors_.count(x.name)) tensors_[x.name] = x;   // titan (Dec 8): an extra GGUF never overrides the model
     }
 }
 

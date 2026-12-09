@@ -93,7 +93,12 @@ std::vector<uint8_t> take_rows(const GTensor& t, const std::vector<std::pair<int
     return out;
 }
 // columns of every row: the column ranges (whole blocks) one after another
-std::vector<uint8_t> take_cols(const GTensor& t, const std::vector<std::pair<int, int>>& ranges, int e = 0) {
+std::vector<uint8_t> take_cols(const GTensor& t, const std::vector<std::pair<int, int>>& ranges0, int e = 0) {
+    // titan (Dec 8): adjacent ranges merged (ggml-org's Q4_K ssm_out: 128-column heads, in groups of 8 = whole blocks)
+    std::vector<std::pair<int, int>> ranges;
+    for (auto [c0, n] : ranges0)
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == c0) ranges.back().second += n;
+        else ranges.push_back({c0, n});
     const size_t rb = t.row_bytes();
     const GTypeInfo ti = gtype_info(t.type);
     const uint8_t* base = t.data + (size_t) e * t.ne[1] * rb;
@@ -114,6 +119,7 @@ uint8_t* upload(const void* p, size_t n) {
     return d;
 }
 float* upload_f(const std::vector<float>& v) { return (float*) upload(v.data(), v.size() * 4); }
+void deq_k_row(int type, const uint8_t* row, int n, float* y);   // titan (Dec 8): below
 std::vector<float> f32_of(const GTensor& t) {
     const int64_t n = t.ne[0] * t.ne[1] * t.ne[2];
     std::vector<float> v(n);
@@ -133,6 +139,18 @@ std::vector<float> f32_of(const GTensor& t) {
             std::memcpy(&h, t.data + 2 * i, 2);
             const uint32_t u = (uint32_t) h << 16;
             std::memcpy(&v[i], &u, 4);
+        }
+    } else if (t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K) {   // titan (Dec 8): ggml-org's GGUF
+        const int64_t nr = n / t.ne[0];
+        for (int64_t r = 0; r < nr; ++r) deq_k_row((int) t.type, t.data + r * t.row_bytes(), (int) t.ne[0], v.data() + r * t.ne[0]);
+    } else if (t.type == G_Q8_0) {
+        for (int64_t b = 0; b < n / 32; ++b) {
+            uint16_t h;
+            std::memcpy(&h, t.data + 34 * b, 2);
+            __half_raw r;
+            r.x = h;
+            const float d = __half2float(__half(r));
+            for (int j = 0; j < 32; ++j) v[32 * b + j] = d * (float) (int8_t) t.data[34 * b + 2 + j];
         }
     } else {
         throw std::runtime_error("f32_of: " + t.name + " is type " + std::to_string(t.type));
@@ -218,7 +236,19 @@ std::vector<uint8_t> k_to_q8(int type, const std::vector<uint8_t>& bytes, int nc
 }
 bool g_dense_q8 = false;   // while the MTP layer loads: its K-quant dense matrices become Q8_0 (q4e's window kernels are Q8_0)
 
+// titan (Dec 8): the dense matrices the window kernels read as Q8_0 (Unsloth keeps them Q8_0; ggml-org has Q4_K/Q6_K/BF16)
+std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int ncols);
+inline bool titan_dense(const std::string& n) {
+    for (const char* x : {"ple_", "indexer", "_exps", "gate_inp", "token_embd"})
+        if (n.find(x) != std::string::npos) return false;
+    return n != "output.weight";
+}
 Mat mat(const GTensor& t, const std::vector<uint8_t>& bytes, int ncols) {
+    if ((t.type == G_BF16 || t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K) && ncols % 32 == 0 && titan_dense(t.name)) {
+        GTensor q = t;
+        q.type = G_Q8_0;
+        return mat(q, any_to_q8((int) t.type, bytes, ncols), ncols);
+    }
     if (g_dense_q8 && (t.type == G_Q4_K || t.type == G_Q5_K || t.type == G_Q6_K)) {
         GTensor q = t;
         q.type = G_Q8_0;
@@ -267,6 +297,235 @@ void iq4nl_row(const uint8_t* row, int n, float* y) {
             y[32 * b + l + 16] = d * kv[p[2 + l] >> 4];
         }
     }
+}
+
+// ------------------------------------------------------------------ titan (Dec 8, 2026): ggml-org's GGUF on Titan Xp cards
+// table rows in Q5_0 (ggml-org's PLE) and Q4_K (ggml-org's token_embd), besides IQ4_NL (Unsloth)
+void q5_0_row(const uint8_t* row, int n, float* y) {
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* p = row + 22 * b;
+        const float d = h2f_host(p);
+        uint32_t qh;
+        std::memcpy(&qh, p + 2, 4);
+        const uint8_t* qs = p + 6;
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = ((qs[j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16;
+            const int x1 = ((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16;
+            y[32 * b + j] = d * x0;
+            y[32 * b + j + 16] = d * x1;
+        }
+    }
+}
+void table_row(int type, const uint8_t* row, int n, float* y) {
+    if (type == T_IQ4_NL) iq4nl_row(row, n, y);
+    else if (type == 6) q5_0_row(row, n, y);
+    else deq_k_row(type, row, n, y);
+}
+// one row of any type in the file (BF16, F32, Q8_0, K-quants) as floats
+// titan (Dec 8): draft windows of at most Q4E_SNAP_T tokens (GDN snapshots are written only there); with prompt lookup
+// (Q4E_LOOKUP, drafts up to 15) back to TMAX
+inline int titan_graph_t() {   // titan (Dec 9): Q4E_GRAPH_T
+    static const int v = [] {
+        const char* e = std::getenv("Q4E_GRAPH_T");
+        return e ? std::max(1, std::min(TS, std::atoi(e))) : TS;
+    }();
+    return v;
+}
+inline int titan_moe_shape() {   // titan (Dec 9): Q4E_PF32_MOE, the f32 expert tile shape
+    static const int v = [] { const char* e = std::getenv("Q4E_PF32_MOE"); return e ? std::max(0, std::min(3, std::atoi(e))) : 0; }();
+    return v;
+}
+inline bool titan_pf32() {   // titan (Dec 9): Q4E_PF32 (on by default)
+    static const bool v = [] { const char* e = std::getenv("Q4E_PF32"); return !(e && std::string(e) == "0"); }();
+    return v;
+}
+inline int titan_snap_t() {
+    static const int v = [] {
+        const char* e = std::getenv("Q4E_SNAP_T");
+        if (!e || std::getenv("Q4E_LOOKUP")) return TMAX;
+        return std::max(2, std::min(TMAX, std::atoi(e)));
+    }();
+    return v;
+}
+void row_f32(int st, const uint8_t* row, int ncols, float* f) {
+    if (st == T_BF16) {
+        for (int i = 0; i < ncols; ++i) {
+            const uint32_t u = (uint32_t) (row[2 * i] | (row[2 * i + 1] << 8)) << 16;
+            std::memcpy(&f[i], &u, 4);
+        }
+    } else if (st == T_F32) {
+        std::memcpy(f, row, (size_t) ncols * 4);
+    } else if (st == T_Q8_0) {
+        for (int b = 0; b < ncols / 32; ++b) {
+            const float d = h2f_host(row + 34 * b);
+            for (int j = 0; j < 32; ++j) f[32 * b + j] = d * (float) (int8_t) row[34 * b + 2 + j];
+        }
+    } else {
+        deq_k_row(st, row, ncols, f);
+    }
+}
+// rows of any type -> Q8_0 (amax / 127 per block of 32, like k_to_q8)
+std::vector<uint8_t> any_to_q8(int type, const std::vector<uint8_t>& bytes, int ncols) {
+    if (type == T_Q8_0) return bytes;
+    const size_t rb = row_bytes(type, ncols), nr = bytes.size() / rb;
+    std::vector<uint8_t> o(nr * (ncols / 32) * 34);
+    std::vector<float> y(ncols);
+    for (size_t r = 0; r < nr; ++r) {
+        row_f32(type, bytes.data() + r * rb, ncols, y.data());
+        for (int b = 0; b < ncols / 32; ++b) {
+            float amax = 0.f;
+            for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(y[32 * b + l]));
+            const float dd = amax / 127.f, id = dd ? 1.f / dd : 0.f;
+            uint8_t* blk = o.data() + (r * (ncols / 32) + b) * 34;
+            const __half hd = __float2half(dd);
+            std::memcpy(blk, &hd, 2);
+            for (int l = 0; l < 32; ++l) blk[2 + l] = (uint8_t) (int8_t) std::lround(y[32 * b + l] * id);
+        }
+    }
+    return o;
+}
+// Q6_K -> Q5_K (rows of ncols values)
+// Q5_K as llama.cpp's quantize_row_q5_K_ref (ggml-quants.c, MIT): each block of 32 gets its scale and minimum from
+// make_qkx2_quants (a search over 16 scales, error weighted by av_x + |x|), then 6-bit scales and minimums
+static inline int q5k_nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i;
+    std::memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+static float q5k_make_qkx2(int n, int nmax, const float* x, const float* weights, uint8_t* L, float* the_min, uint8_t* Laux,
+                           float rmin, float rdelta, int nstep) {
+    float min = x[0], max = x[0], sum_w = weights[0], sum_x = sum_w * x[0];
+    for (int i = 1; i < n; ++i) {
+        if (x[i] < min) min = x[i];
+        if (x[i] > max) max = x[i];
+        const float w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if (min > 0) min = 0;
+    if (max == min) {
+        for (int i = 0; i < n; ++i) L[i] = 0;
+        *the_min = -min;
+        return 0.f;
+    }
+    float iscale = nmax / (max - min), scale = 1 / iscale, best_error = 0;
+    for (int i = 0; i < n; ++i) {
+        const int l = q5k_nearest_int(iscale * (x[i] - min));
+        L[i] = (uint8_t) std::max(0, std::min(nmax, l));
+        const float diff = scale * L[i] + min - x[i];
+        best_error += weights[i] * diff * diff;
+    }
+    for (int is = 0; is <= nstep; ++is) {
+        iscale = (rmin + rdelta * is + nmax) / (max - min);
+        float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = q5k_nearest_int(iscale * (x[i] - min));
+            l = std::max(0, std::min(nmax, l));
+            Laux[i] = (uint8_t) l;
+            const float w = weights[i];
+            sum_l += w * l;
+            sum_l2 += w * l * l;
+            sum_xl += w * l * x[i];
+        }
+        const float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D > 0) {
+            float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D, this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+            if (this_min > 0) {
+                this_min = 0;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_error = 0;
+            for (int i = 0; i < n; ++i) {
+                const float diff = this_scale * Laux[i] + this_min - x[i];
+                cur_error += weights[i] * diff * diff;
+            }
+            if (cur_error < best_error) {
+                for (int i = 0; i < n; ++i) L[i] = Laux[i];
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    *the_min = -min;
+    return scale;
+}
+void q5k_quant_row(const float* x, int n, uint8_t* out) {
+    for (int sb = 0; sb < n / 256; ++sb, x += 256, out += 176) {
+        uint8_t L[256], Laux[32];
+        float mins[8], scales[8], weights[32], max_scale = 0, max_min = 0;
+        for (int j = 0; j < 8; ++j) {
+            float sum_x2 = 0;
+            for (int l = 0; l < 32; ++l) sum_x2 += x[32 * j + l] * x[32 * j + l];
+            const float av_x = std::sqrt(sum_x2 / 32);
+            for (int l = 0; l < 32; ++l) weights[l] = av_x + std::fabs(x[32 * j + l]);
+            scales[j] = q5k_make_qkx2(32, 31, x + 32 * j, weights, L + 32 * j, &mins[j], Laux, -0.5f, 0.1f, 15);
+            max_scale = std::max(max_scale, scales[j]);
+            max_min = std::max(max_min, mins[j]);
+        }
+        std::memset(out, 0, 176);
+        uint8_t* s = out + 4;
+        const float inv_scale = max_scale > 0 ? 63.f / max_scale : 0.f, inv_min = max_min > 0 ? 63.f / max_min : 0.f;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t ls = (uint8_t) std::min(63, q5k_nearest_int(inv_scale * scales[j]));
+            const uint8_t lm = (uint8_t) std::min(63, q5k_nearest_int(inv_min * mins[j]));
+            if (j < 4) {
+                s[j] = ls;
+                s[j + 4] = lm;
+            } else {
+                s[j + 4] = (ls & 0xF) | ((lm & 0xF) << 4);
+                s[j - 4] |= (ls >> 4) << 6;
+                s[j] |= (lm >> 4) << 6;
+            }
+        }
+        const __half hd = __float2half(max_scale / 63.f), hm = __float2half(max_min / 63.f);
+        std::memcpy(out, &hd, 2);
+        std::memcpy(out + 2, &hm, 2);
+        const float d0 = __half2float(hd), dm0 = __half2float(hm);
+        for (int j = 0; j < 8; ++j) {
+            int sc, m;
+            kq_scale_min(j, s, sc, m);
+            const float d = d0 * sc;
+            if (!d) continue;
+            const float dm = dm0 * m;
+            for (int ii = 0; ii < 32; ++ii) L[32 * j + ii] = (uint8_t) std::max(0, std::min(31, q5k_nearest_int((x[32 * j + ii] + dm) / d)));
+        }
+        uint8_t *qh = out + 16, *ql = out + 48;
+        uint8_t m1 = 1, m2 = 2;
+        for (int nn = 0; nn < 256; nn += 64) {
+            for (int j = 0; j < 32; ++j) {
+                int l1 = L[nn + j], l2 = L[nn + j + 32];
+                if (l1 > 15) l1 -= 16, qh[j] |= m1;
+                if (l2 > 15) l2 -= 16, qh[j] |= m2;
+                ql[j] = (uint8_t) (l1 | (l2 << 4));
+            }
+            m1 <<= 2;
+            m2 <<= 2;
+            ql += 32;
+        }
+    }
+}
+std::vector<uint8_t> q6k_to_q5k(const std::vector<uint8_t>& src, int ncols, float* err) {
+    const size_t nr = src.size() / row_bytes(T_Q6_K, ncols), sb = row_bytes(T_Q6_K, ncols), rb = row_bytes(T_Q5_K, ncols);
+    std::vector<uint8_t> out(nr * rb);
+    std::vector<float> es(8, 0.f), ms(8, 0.f);
+    std::vector<std::thread> th;
+    for (int t = 0; t < 8; ++t)
+        th.emplace_back([&, t] {
+            std::vector<float> f(ncols), g(ncols);
+            for (size_t r = t; r < nr; r += 8) {
+                deq_k_row(T_Q6_K, src.data() + r * sb, ncols, f.data());
+                q5k_quant_row(f.data(), ncols, out.data() + r * rb);
+                if (err) {
+                    deq_k_row(T_Q5_K, out.data() + r * rb, ncols, g.data());
+                    for (int i = 0; i < ncols; ++i) es[t] = std::max(es[t], std::fabs(g[i] - f[i])), ms[t] = std::max(ms[t], std::fabs(f[i]));
+                }
+            }
+        });
+    for (auto& x : th) x.join();
+    if (err) *err = *std::max_element(es.begin(), es.end()) / std::max(*std::max_element(ms.begin(), ms.end()), 1e-20f);
+    return out;
 }
 
 // ------------------------------------------------------------------ the model on one card
@@ -535,9 +794,14 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         for (int h : vh) rb.push_back({h, 1});
         for (int h : vh) rb.push_back({NVH + h, 1});
         std::vector<uint8_t> both = take_rows(w, r), bab = take_rows(ba, rb);
-        if (w.type != ba.type) throw std::runtime_error("qkv_gate and beta_alpha of different types");
-        both.insert(both.end(), bab.begin(), bab.end());
-        L.qkvzba = mat(w, both, N);
+        {   // titan (Dec 8): ggml-org's qkv_gate (Q4_K/Q6_K) and beta|alpha (BF16), each from its own type to Q8_0
+            both = any_to_q8((int) w.type, both, N);
+            bab = any_to_q8((int) ba.type, bab, N);
+            both.insert(both.end(), bab.begin(), bab.end());
+            GTensor wq8 = w;
+            wq8.type = G_Q8_0;
+            L.qkvzba = mat(wq8, both, N);
+        }
         // conv weights [8192 channels][4] -> this card's q | k | v channels
         const std::vector<float> cw = f32_of(g.t(blk(il, "ssm_conv1d.weight")));
         std::vector<float> cl;
@@ -558,7 +822,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.ssm_out = mat(so, take_cols(so, cr), 16 * HS);
         L.conv_st = dalloc((size_t) 3 * (2 * 8 * HS + 16 * HS));
         L.S = dalloc((size_t) 16 * HS * HS);
-        L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
+        L.snapS = dalloc((size_t) (titan_snap_t() - 1) * 16 * HS * HS);   // titan (Dec 8): Q4E_SNAP_T
         L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
     } else {
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
@@ -566,9 +830,15 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& wv = g.t(blk(il, "attn_v.weight"));
         std::vector<uint8_t> qkv = take_rows(wq, {{c * 8 * 2 * HD, 8 * 2 * HD}}), kb = take_rows(wk, {{c * HD, HD}}),
                              vb = take_rows(wv, {{c * HD, HD}});
+        // titan (Dec 8): ggml-org's q (Q4_K), k (Q4_K), v (Q6_K in 6 layers of 10), each from its own type to Q8_0
+        qkv = any_to_q8((int) wq.type, qkv, N);
+        kb = any_to_q8((int) wk.type, kb, N);
+        vb = any_to_q8((int) wv.type, vb, N);
         qkv.insert(qkv.end(), kb.begin(), kb.end());
         qkv.insert(qkv.end(), vb.begin(), vb.end());
-        L.wqkv = mat(wq, qkv, N);
+        GTensor wq8 = wq;
+        wq8.type = G_Q8_0;
+        L.wqkv = mat(wq8, qkv, N);
         const GTensor& wo = g.t(blk(il, "attn_output.weight"));
         L.wo = mat(wo, take_cols(wo, {{c * 8 * HD, 8 * HD}}), 8 * HD);
         L.q_norm = upload_f(f32_of(g.t(blk(il, "attn_q_norm.weight"))));
@@ -670,7 +940,9 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
         L.gu_rb = ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
-        L.d_type = (int) de.type;
+        // titan (Dec 8): ggml-org's Q6_K down experts (20 layers) as Q5_K, like Unsloth's UD-Q4_K_XL (memory; Q4E_KEEP_Q6K=1: keep Q6_K)
+        const bool titan_q5 = de.type == G_Q6_K && !std::getenv("Q4E_KEEP_Q6K");
+        L.d_type = titan_q5 ? (int) T_Q5_K : (int) de.type;
         L.d_rb = L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
         L.d_eb = L.d_rb * N;
         std::vector<uint8_t> gb, ub, db;
@@ -683,6 +955,11 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
             auto b = take_rows(ue, {{c * FFH, FFH}}, e);
             ub.insert(ub.end(), b.begin(), b.end());
             auto d = take_cols(de, {{c * FFH, FFH}}, e);
+            if (titan_q5) {
+                float err = 0.f;
+                d = q6k_to_q5k(d, FFH, e == 0 ? &err : nullptr);
+                if (e == 0 && c == 0) std::fprintf(stderr, "q4e titan: layer %d down experts Q6_K -> Q5_K, max error %.4f of max |w|\n", il, err);
+            }
             db.insert(db.end(), d.begin(), d.end());
         }
         L.gate_e = upload(gb.data(), gb.size());
@@ -774,9 +1051,10 @@ void load_card(Card& k, const GgufMin& g) {
         if (k.c == 0 && il % 8 == 7) std::fprintf(stderr, "q4e: layers 0-%d loaded\n", il);
     }
     // the MTP layer: its dense K-quant matrices as Q8_0 (they make drafts only: the window checks every one)
+    const bool titan_mtp = !std::getenv("Q4E_NO_MTP_LAYER");   // titan (Dec 8): without the MTP layer (memory)
     g_dense_q8 = true;
-    load_layer(k, g, k.mtp, NL, vh, kh);
-    {
+    if (titan_mtp) load_layer(k, g, k.mtp, NL, vh, kh);
+    if (titan_mtp) {
         auto f = [&](const char* nm) { return blk(NL, nm); };
         const GTensor& eh = g.t(f("nextn.eh_proj.weight"));   // [4096 in] -> 2048
         k.eh = mat_all(eh);
@@ -792,6 +1070,11 @@ void load_card(Card& k, const GgufMin& g) {
     k.head_up = mat_all(g.t("output_hc_up.weight"));
     const GTensor& o = g.t("output.weight");
     k.out = mat(o, take_rows(o, {{c * VOCAB / 2, VOCAB / 2}}), N);
+    {   // titan (Dec 8): how much VRAM is left after the weights
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "q4e titan: card %d after the weights: %.0f MiB free of %.0f\n", c, fr / 1048576.0, tot / 1048576.0);
+    }
     // activations
     k.res = dalloc(D); k.xn = dalloc(D); k.li = dalloc(LR + HC); k.lo = dalloc(LR); k.gate = dalloc(D); k.mixed = dalloc(N);
     k.part = dalloc(N); k.full = dalloc(N); k.emb = dalloc(N); k.ple_emb = dalloc(N);
@@ -1075,7 +1358,9 @@ struct Engine {
         cap = cap / 4 * 4;
         kv_tier = cap < MAXPOS;
         kv_cache = kv_tier ? (int) cap : MAXPOS;
-        if (kv_tier && cap < 4 * (KV_MISS + 4096))
+        // titan (Dec 9): the threshold with the real prompt chunk (Q4E_PF_CHUNK, 256..8192; 4096 by default as before)
+        const int titan_pfc = std::getenv("Q4E_PF_CHUNK") ? std::min(8192, std::max(256, std::atoi(std::getenv("Q4E_PF_CHUNK")))) : 4096;
+        if (kv_tier && cap < 4 * (KV_MISS + titan_pfc))
             throw std::runtime_error("q4e: room on the cards for " + std::to_string(cap) + " positions of K/V only (--max-context " +
                                      std::to_string(MAXPOS) + ")");
         for (auto& kc : k) {
@@ -2921,6 +3206,7 @@ struct Engine {
     void capture_win() {
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
+                if (T > titan_graph_t()) continue;   // titan (Dec 9): Q4E_GRAPH_T
                 s_T = T;
                 s_long = lg;
                 for (auto& kc : k) {
@@ -2989,9 +3275,9 @@ struct Engine {
         for (auto& kc : k)   // the graphs back to back, after both cards' copies
             if (kc.wexec) {
                 CK(cudaSetDevice(kc.dev));
-                CK(cudaGraphLaunch(lg ? (T <= TS ? kc.wexecL_t[T] : kc.wexecL) : (T <= TS ? kc.wexec_t[T] : kc.wexec), kc.st));
+                CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.wexecL_t[T] : kc.wexecL) : (T <= titan_graph_t() ? kc.wexec_t[T] : kc.wexec), kc.st));
             }
-        s_T = T <= TS ? T : 0;
+        s_T = T <= titan_graph_t() ? T : 0;   // titan (Dec 9)
         s_long = lg;
         if (!k[0].wexec)   // Q4E_PROF: the parts in turn, timed
             for (int p = 0; p < NPART; ++p)
@@ -3095,6 +3381,7 @@ struct Engine {
     void capture_mtp() {
         for (int lg = 0; lg < 2; ++lg)
             for (int T = 0; T <= TS; ++T) {
+                if (T > titan_graph_t()) continue;   // titan (Dec 9): Q4E_GRAPH_T
                 s_T = T;
                 s_long = lg;
                 for (auto& kc : k) {
@@ -3157,7 +3444,7 @@ struct Engine {
             CK(cudaMemcpyAsync(kc.d_T, kc.h_wT, 4, cudaMemcpyHostToDevice, kc.st));
             CK(cudaMemcpyAsync(kc.d_snap, kc.h_snap, 4, cudaMemcpyHostToDevice, kc.st));
             const bool lg = pos0 + T - 1 >= QSA_LONG;
-            CK(cudaGraphLaunch(lg ? (T <= TS ? kc.mexecL_t[T] : kc.mexecL) : (T <= TS ? kc.mexec_t[T] : kc.mexec), kc.st));
+            CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.mexecL_t[T] : kc.mexecL) : (T <= titan_graph_t() ? kc.mexec_t[T] : kc.mexec), kc.st));
         }
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -3219,7 +3506,7 @@ struct Engine {
             for (int gi = 0; gi < 8; ++gi) {
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t row = mixed % ple_voc[h] + ple_off[h];
-                iq4nl_row(ple_data + row * rb, 128, e + h * 128);
+                table_row((int) ple_tab->type, ple_data + row * rb, 128, e + h * 128);
             }
         }
     }
@@ -3235,7 +3522,7 @@ struct Engine {
             throw std::runtime_error("q4e: image cell " + std::to_string(cell) + " without its row");
         }
         if (tok < 0 || tok >= VOCAB) throw std::runtime_error("q4e: token " + std::to_string(tok) + " outside the vocabulary");
-        iq4nl_row(tok_data + (size_t) tok * tok_embd->row_bytes(), N, y);
+        table_row((int) tok_embd->type, tok_data + (size_t) tok * tok_embd->row_bytes(), N, y);
     }
     // slot s's pictures (in order, cells of its conversation as the request numbers them): the rows for the reads, and the rotary
     // table of the slot's whole context on both cards (as Strata's set_images); none: a cell's position is the cell again
@@ -4028,6 +4315,7 @@ int main(int argc, char** argv) {
         Engine en(model);
         const char* mv = std::getenv("Q4E_MTP");
         const int KM = mv ? std::min(std::atoi(mv), TS - 1) : 0;
+        if (KM + 1 > titan_snap_t()) throw std::runtime_error("q4e titan: Q4E_MTP " + std::to_string(KM) + " needs Q4E_SNAP_T > " + std::to_string(KM));
         if (KM > 0) {
             en.load_drafter(default_draft_vocab());
         }

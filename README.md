@@ -1,3 +1,6 @@
+> **This fork, branch `titan-xp`:** q4e ported to two **Titan Xp 12 GB** (sm_61, consumer Pascal): Qwen4-35B-A3B at
+> 121 tokens/s on an X79 machine built from used parts. What changed, how to build it and the numbers: [TITAN_XP.md](TITAN_XP.md).
+
 <div align="center">
 
 # 😱 Scream P100
